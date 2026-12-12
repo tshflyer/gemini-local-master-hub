@@ -78,6 +78,11 @@ import {
   applyCorsHeaders,
   buildOpenApiSpec
 } from "./lib/openapi-bridge.mjs";
+import {
+  createConfigStore,
+  createExecutableResolver,
+  readFileHeadUtf8
+} from "./lib/runtime-cache.mjs";
 
 const IS_WIN = process.platform === "win32";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -215,23 +220,17 @@ function loadOrCreateConfig() {
 }
 
 let config = loadOrCreateConfig();
-let lastConfigMtimeMs = 0;
-let lastConfigStatCheckMs = 0;
-try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
+const configStore = createConfigStore({
+  configPath: CONFIG_PATH,
+  initialConfig: config,
+  minStatIntervalMs: 2000,
+  onChange: (next) => {
+    config = next;
+  }
+});
 
 function syncConfigFromDiskIfChanged() {
-  const now = Date.now();
-  if (now - lastConfigStatCheckMs < 2000) return config;
-  lastConfigStatCheckMs = now;
-  try {
-    const st = fs.statSync(CONFIG_PATH);
-    if (st.mtimeMs !== lastConfigMtimeMs) {
-      const fresh = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
-      if (!fresh || typeof fresh !== "object" || Array.isArray(fresh)) return config;
-      config = fresh;
-      lastConfigMtimeMs = st.mtimeMs;
-    }
-  } catch {}
+  config = configStore.sync();
   return config;
 }
 
@@ -278,7 +277,7 @@ const oauth2 = createOAuth2Manager({
 
 function updateConfigLive(patch = {}) {
   const prevPause = Boolean(config.pauseWrites);
-  const currentOnDisk = readFreshConfigSafe();
+  const currentOnDisk = readFreshConfigSafe({ bypassStatCache: true });
   const merged = { ...currentOnDisk, ...patch };
   const tmp = `${CONFIG_PATH}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   try {
@@ -288,8 +287,7 @@ function updateConfigLive(patch = {}) {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
     throw err;
   }
-  config = merged;
-  try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
+  config = configStore.commit(merged);
   if (!prevPause && Boolean(config.pauseWrites) && !IS_STDIO_MODE && config.desktopNotifications !== false) {
     notifyDesktop("Gemini Hub — Writes Paused (423)", "Emergency pauseWrites enabled; remote mutations are blocked.");
   }
@@ -642,119 +640,32 @@ function resolveAgyEffort(model, requestedEffort) {
   };
 }
 
-function readFreshConfigSafe() {
-  try {
-    if (fs.existsSync(CONFIG_PATH)) {
-      return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
-    }
-  } catch {}
+function readFreshConfigSafe(opts = {}) {
+  config = configStore.readFresh(opts);
   return config;
 }
 
-let FRESH_PATH_CACHE = { at: 0, dirs: [] };
+const executableResolver = createExecutableResolver({
+  platform: process.platform,
+  env: process.env,
+  userHome: USER_HOME
+});
+
 function getFreshPathDirs() {
-  if (process.platform !== "win32") return [];
-  if (Date.now() - FRESH_PATH_CACHE.at < 60000) return FRESH_PATH_CACHE.dirs;
-  const dirs = [];
-  try {
-    // Use PowerShell with UTF-8 output so non-ASCII (e.g. Chinese) PATH entries survive; reg.exe prints in the OEM codepage
-    const ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::GetEnvironmentVariable('Path','Machine')";
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", windowsHide: true, timeout: 6000 });
-    for (const line of (r.stdout || "").split(/\r?\n/)) {
-      for (const raw of line.split(";")) {
-        const expanded = raw.trim().replace(/%([^%]+)%/g, (_, v) => process.env[v] ?? `%${v}%`);
-        if (expanded && !expanded.includes("%")) dirs.push(expanded);
-      }
-    }
-  } catch {}
-  FRESH_PATH_CACHE = { at: Date.now(), dirs: [...new Set(dirs)] };
-  return FRESH_PATH_CACHE.dirs;
+  return executableResolver.getFreshPathDirs();
 }
 
 function mergeFreshPath(envPath = "") {
-  const cur = String(envPath || "").split(path.delimiter).filter(Boolean);
-  const curLower = new Set(cur.map((d) => d.toLowerCase()));
-  const extra = getFreshPathDirs().filter((d) => !curLower.has(d.toLowerCase()));
-  return extra.length ? [...cur, ...extra].join(path.delimiter) : envPath;
+  return executableResolver.mergeFreshPath(envPath);
 }
 
 // Resolve patterns like C:\...\bin\*\codex.exe (single '*' segment), picking the newest match
 function resolveGlobCandidate(patterns) {
-  for (const pattern of patterns) {
-    const parts = pattern.split(/[\\/]/);
-    const starIdx = parts.indexOf("*");
-    if (starIdx < 0) {
-      if (fs.existsSync(pattern)) return pattern;
-      continue;
-    }
-    const base = parts.slice(0, starIdx).join(path.sep);
-    const rest = parts.slice(starIdx + 1).join(path.sep);
-    try {
-      const hits = fs.readdirSync(base, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => path.join(base, d.name, rest))
-        .filter((p) => fs.existsSync(p))
-        .map((p) => ({ p, m: fs.statSync(p).mtimeMs }))
-        .sort((a, b) => b.m - a.m);
-      if (hits.length) return hits[0].p;
-    } catch {}
-  }
-  return null;
+  return executableResolver.resolveGlobCandidate(patterns);
 }
 
-const EXEC_RESOLVE_CACHE = new Map();
 function resolveExecutablePath(cmdOrPath) {
-  const key = String(cmdOrPath || "").trim().toLowerCase();
-  const hit = EXEC_RESOLVE_CACHE.get(key);
-  if (hit && Date.now() - hit.at < 60000 && (hit.value === null || fs.existsSync(hit.value))) return hit.value;
-  const value = resolveExecutablePathUncached(cmdOrPath);
-  EXEC_RESOLVE_CACHE.set(key, { at: Date.now(), value });
-  return value;
-}
-
-function resolveExecutablePathUncached(cmdOrPath) {
-  const raw = String(cmdOrPath || "").trim();
-  if (!raw) return null;
-  if (/[\\/]/.test(raw)) {
-    const abs = path.resolve(raw);
-    return fs.existsSync(abs) ? abs : null;
-  }
-  try {
-    const locator = process.platform === "win32" ? "where.exe" : "which";
-    const res = spawnSync(locator, [raw], { windowsHide: true, encoding: "utf8", timeout: 3000 });
-    if (res.status === 0 && res.stdout) {
-      const lines = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const runnable = process.platform === "win32"
-        ? lines.filter((p) => /\.(exe|cmd|bat|com)$/i.test(p))
-        : lines;
-      const found = runnable.find((p) => fs.existsSync(p));
-      if (found) return found;
-    }
-  } catch {}
-  // Fallback: daemon PATH may be stale (started before the user installed the CLI)
-  if (process.platform === "win32") {
-    const exts = /\.[a-z0-9]+$/i.test(raw) ? [""] : [".exe", ".cmd", ".bat", ".com"];
-    for (const dir of getFreshPathDirs()) {
-      for (const ext of exts) {
-        const candidate = path.join(dir, raw + ext);
-        if (/\.(exe|cmd|bat|com)$/i.test(candidate) && fs.existsSync(candidate)) return candidate;
-      }
-    }
-  } else {
-    const posixDirs = [
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      "/usr/bin",
-      path.join(USER_HOME, ".local", "bin"),
-      path.join(USER_HOME, ".npm-global", "bin"),
-      path.join(USER_HOME, ".bun", "bin")
-    ];
-    for (const dir of posixDirs) {
-      const candidate = path.join(dir, raw);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
+  return executableResolver.resolveExecutablePath(cmdOrPath);
 }
 
 function resolveCmdShimTarget(resolvedBin, knownRelJsPaths = []) {
@@ -919,8 +830,22 @@ const BUILTIN_AGENT_PRESETS = {
   }
 };
 
+const AGENT_REGISTRY_CACHE_TTL_MS = 30_000;
+let agentRegistryCache = { at: 0, configVersion: -1, envPath: "", value: null };
+
 function buildAgentRegistry() {
   const liveCfg = readFreshConfigSafe();
+  const cfgVersion = configStore.getVersion();
+  const envPath = String(process.env.PATH || process.env.Path || "");
+  const now = Date.now();
+  if (
+    agentRegistryCache.value &&
+    agentRegistryCache.configVersion === cfgVersion &&
+    agentRegistryCache.envPath === envPath &&
+    now - agentRegistryCache.at < AGENT_REGISTRY_CACHE_TTL_MS
+  ) {
+    return agentRegistryCache.value;
+  }
   const userAgents = (liveCfg.agents && typeof liveCfg.agents === "object" && !Array.isArray(liveCfg.agents))
     ? liveCfg.agents
     : {};
@@ -1005,8 +930,13 @@ function buildAgentRegistry() {
     };
   }
 
-  return { liveCfg, entries };
+  const result = { liveCfg, entries };
+  agentRegistryCache = { at: now, configVersion: cfgVersion, envPath, value: result };
+  return result;
 }
+
+const SKILL_META_CACHE = new Map();
+const MAX_SKILL_META_CACHE = 512;
 
 function collectLocalSkills(liveCfg = config) {
   const home = USER_HOME;
@@ -1045,29 +975,46 @@ function collectLocalSkills(liveCfg = config) {
         try { if (!fs.statSync(full).isDirectory()) continue; } catch { continue; }
       }
       const skillFile = path.join(full, "SKILL.md");
-      if (!fs.existsSync(skillFile)) continue;
-      let name = e.name;
-      let description = "";
+      let st;
       try {
-        const head = fs.readFileSync(skillFile, "utf8").replace(/^\uFEFF/, "").slice(0, 4000);
-        const fm = head.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
-        if (fm) {
-          const nm = fm[1].match(/^name:\s*(.+)$/m);
-          if (nm) name = nm[1].trim().replace(/^["']|["']$/g, "");
-          const lines = fm[1].split(/\r?\n/);
-          const di = lines.findIndex((l) => /^description:/.test(l));
-          if (di >= 0) {
-            const buf = [lines[di].replace(/^description:\s*(>-?|\|-?)?\s*/, "")];
-            for (let j = di + 1; j < lines.length && /^\s+/.test(lines[j]); j++) buf.push(lines[j].trim());
-            description = buf.join(" ").replace(/\s+/g, " ").trim().replace(/^["']|["']$/g, "");
+        st = fs.statSync(skillFile);
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+      let cached = SKILL_META_CACHE.get(skillFile);
+      if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
+        let name = e.name;
+        let description = "";
+        try {
+          const head = readFileHeadUtf8(skillFile, 4096).slice(0, 4000);
+          const fm = head.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+          if (fm) {
+            const nm = fm[1].match(/^name:\s*(.+)$/m);
+            if (nm) name = nm[1].trim().replace(/^["']|["']$/g, "");
+            const lines = fm[1].split(/\r?\n/);
+            const di = lines.findIndex((l) => /^description:/.test(l));
+            if (di >= 0) {
+              const buf = [lines[di].replace(/^description:\s*(>-?|\|-?)?\s*/, "")];
+              for (let j = di + 1; j < lines.length && /^\s+/.test(lines[j]); j++) buf.push(lines[j].trim());
+              description = buf.join(" ").replace(/\s+/g, " ").trim().replace(/^["']|["']$/g, "");
+            }
           }
+        } catch {}
+        let realKey = skillFile.toLowerCase();
+        try { realKey = fs.realpathSync(skillFile).toLowerCase(); } catch {}
+        cached = { mtimeMs: st.mtimeMs, size: st.size, name, description: description.slice(0, 240), realKey };
+        if (SKILL_META_CACHE.has(skillFile)) {
+          SKILL_META_CACHE.delete(skillFile);
+        } else if (SKILL_META_CACHE.size >= MAX_SKILL_META_CACHE) {
+          const oldest = SKILL_META_CACHE.keys().next().value;
+          if (oldest !== undefined) SKILL_META_CACHE.delete(oldest);
         }
-      } catch {}
-      let key = skillFile.toLowerCase();
-      try { key = fs.realpathSync(skillFile).toLowerCase(); } catch {}
-      if (seen.has(key)) continue;
-      seen.add(key);
-      skills.push({ name, description: description.slice(0, 240), source: dir, path: skillFile });
+        SKILL_META_CACHE.set(skillFile, cached);
+      }
+      if (seen.has(cached.realKey)) continue;
+      seen.add(cached.realKey);
+      skills.push({ name: cached.name, description: cached.description, source: dir, path: skillFile });
     }
   }
   return skills;
@@ -3338,8 +3285,8 @@ function resolveAuthorizedClient(req, pathname) {
 
   if (matched) return matched;
 
-  if (timingSafeEqualStr(pathname, config.secretPath)) {
-    if (!config.requireBearerHeader || timingSafeEqualStr(authHeader, `Bearer ${config.bearerToken}`)) {
+    const authOk = !config.requireBearerHeader || timingSafeEqualStr(authHeader, `Bearer ${config.bearerToken}`);
+    if (authOk && timingSafeEqualStr(pathname, config.secretPath)) {
       return {
         authorized: true,
         clientId: "legacy",
@@ -3347,7 +3294,6 @@ function resolveAuthorizedClient(req, pathname) {
         policyOverrides: {}
       };
     }
-  }
   return { authorized: false, clientId: null, principal: null, policyOverrides: {} };
 }
 

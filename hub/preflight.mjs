@@ -191,6 +191,24 @@ export function resolvePublicUrl({ config = {}, dataDir = "" } = {}) {
   return null;
 }
 
+async function runSinglePreflightSample({ config, target, metricsPort }) {
+  const [origin, tunnel] = await Promise.all([
+    probeOrigin(config),
+    probeTunnel(metricsPort)
+  ]);
+  const edge = target ? await probeEdge(target, config) : null;
+  const verdict = decideVerdict(origin, edge, tunnel);
+  return {
+    ok: verdict === "healthy",
+    verdict,
+    advice: verdict === "edge_error" && edge ? `公网链路异常：${edge.detail}` : VERDICT_ADVICE[verdict] || "",
+    url: target ? maskUrl(target) : null,
+    secretPathMatches: edge ? edge.secretPathMatches : null,
+    checkedAt: new Date().toISOString(),
+    checks: { origin, tunnel, edge }
+  };
+}
+
 export async function runPreflight(options = {}) {
   const {
     config = {},
@@ -229,20 +247,11 @@ export async function runPreflight(options = {}) {
 
   for (;;) {
     attempts += 1;
-    const origin = await probeOrigin(config);
-    const tunnel = await probeTunnel(metricsPort);
-    const edge = target ? await probeEdge(target, config) : null;
-    const verdict = decideVerdict(origin, edge, tunnel);
+    const sample = await runSinglePreflightSample({ config, target, metricsPort });
     snapshot = {
-      ok: verdict === "healthy",
-      verdict,
-      advice: verdict === "edge_error" && edge ? `公网链路异常：${edge.detail}` : VERDICT_ADVICE[verdict] || "",
-      url: target ? maskUrl(target) : null,
-      secretPathMatches: edge ? edge.secretPathMatches : null,
+      ...sample,
       attempts,
-      waitedMs: Date.now() - started,
-      checkedAt: new Date().toISOString(),
-      checks: { origin, tunnel, edge }
+      waitedMs: Date.now() - started
     };
     if (snapshot.ok) break;
     const elapsed = Date.now() - started;
