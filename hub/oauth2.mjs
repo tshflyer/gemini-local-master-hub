@@ -21,6 +21,7 @@ const DEFAULT_REDIRECT_HOSTS = [
 const PIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // unambiguous chars (no 0/O/1/I)
 const PIN_MAX_FAILURES = 5;
 const PIN_LOCK_MS = 5 * 60 * 1000;
+const CSRF_TTL_MS = 30 * 60 * 1000; // 人工取 PIN/输错的耗时远大于 10 分钟，放宽到 30 分钟
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_ACCESS_TTL_SEC = 30 * 24 * 3600;  // 30 days (friendly to Gemini Web long sessions)
 const DEFAULT_REFRESH_TTL_SEC = 90 * 24 * 3600; // 90 days (non-rotating by default to avoid Gemini multi-worker races)
@@ -227,8 +228,11 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
   // Single-use authorization codes & form CSRF tokens (in-memory, short TTL, bounded size)
   const authCodes = new Map();
   const formCsrfTokens = new Map();
+  // 已批准的会话：同一 CSRF 在 2 分钟内重复提交（双击/客户端重试）直接重放同一个 302
+  const approvedReplays = new Map();
   const MAX_CSRF_TOKENS = 500;
   const MAX_AUTH_CODES = 200;
+  const MAX_APPROVED_REPLAYS = 200;
 
   function setBoundedMap(map, key, val, maxSize) {
     if (map.size >= maxSize) {
@@ -245,6 +249,9 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     }
     for (const [k, exp] of formCsrfTokens) {
       if (exp <= now) formCsrfTokens.delete(k);
+    }
+    for (const [k, v] of approvedReplays) {
+      if (v.expiresAt <= now) approvedReplays.delete(k);
     }
     let dirty = false;
     for (const [hash, rec] of Object.entries(state.tokens)) {
@@ -513,7 +520,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       }
 
       const csrfToken = crypto.randomBytes(24).toString("hex");
-      setBoundedMap(formCsrfTokens, csrfToken, Date.now() + 10 * 60 * 1000, MAX_CSRF_TOKENS);
+      setBoundedMap(formCsrfTokens, csrfToken, Date.now() + CSRF_TTL_MS, MAX_CSRF_TOKENS);
 
       const html = renderApprovalHtml({
         clientName: client?.client_name || clientId,
@@ -539,7 +546,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+        // form-action 必须放行批准后的 302 目标域（Chrome 会对表单提交后的重定向执行同一策略），否则浏览器停在 302 不跳转
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'"
       });
       res.end(html);
       return true;
@@ -579,6 +587,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       }
       const csrfExp = formCsrfTokens.get(csrf);
       if (!csrf || !csrfExp || csrfExp <= Date.now()) {
+        const replay = csrf ? approvedReplays.get(csrf) : null;
+        if (replay && replay.expiresAt > Date.now()) {
+          res.writeHead(302, { Location: replay.location, "Cache-Control": "no-store" });
+          res.end();
+          return true;
+        }
         writeJson(res, 400, { error: "invalid_request", error_description: "Expired or invalid approval session. Please retry from your client." });
         return true;
       }
@@ -589,8 +603,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         for (const [k, v] of Object.entries(params)) {
           if (v !== undefined && v !== "") dest.searchParams.set(k, v);
         }
-        res.writeHead(302, { Location: dest.toString(), "Cache-Control": "no-store" });
-        res.end();
+        const destStr = dest.toString();
+        const safeHref = escapeHtml(destStr);
+        // 302 之外再给一个可点的兜底链接：某些浏览器/内嵌视图拦掉跨域跳转时，页面不会变成空白
+        const fallback = `<!doctype html><meta charset="utf-8"><title>Redirecting…</title><p>Approval completed. If this page does not continue automatically, open:<br><a href="${safeHref}">${safeHref}</a></p>`;
+        res.writeHead(302, { Location: destStr, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(fallback);
       };
 
       if (decision !== "approve") {
@@ -602,12 +620,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       const client = state.clients[clientId];
       if (pinLockedUntil > Date.now()) {
         const nextCsrf = crypto.randomBytes(24).toString("hex");
-        setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + 10 * 60 * 1000, MAX_CSRF_TOKENS);
+        setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + CSRF_TTL_MS, MAX_CSRF_TOKENS);
         res.writeHead(429, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Frame-Options": "DENY",
-          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'"
         });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
@@ -632,12 +650,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         }
         onAudit("oauth_pin_failed", { client_id: clientId, locked: pinLockedUntil > Date.now() }, { ok: false });
         const nextCsrf = crypto.randomBytes(24).toString("hex");
-        setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + 10 * 60 * 1000, MAX_CSRF_TOKENS);
+        setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + CSRF_TTL_MS, MAX_CSRF_TOKENS);
         res.writeHead(403, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Frame-Options": "DENY",
-          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'"
         });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
@@ -668,6 +686,13 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         expiresAt: Date.now() + AUTH_CODE_TTL_MS
       }, MAX_AUTH_CODES);
       onAudit("oauth_approved", { client_id: clientId, redirectHost: vUri.url.hostname, scope });
+      try {
+        const replayDest = new URL(redirectUri);
+        for (const [k, v] of Object.entries({ code, state: stateParam })) {
+          if (v !== undefined && v !== "") replayDest.searchParams.set(k, v);
+        }
+        setBoundedMap(approvedReplays, csrf, { location: replayDest.toString(), expiresAt: Date.now() + 2 * 60 * 1000 }, MAX_APPROVED_REPLAYS);
+      } catch {}
       redirectWith({ code, state: stateParam });
       return true;
     }
