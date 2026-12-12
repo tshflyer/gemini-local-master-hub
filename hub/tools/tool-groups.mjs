@@ -13,7 +13,8 @@ export const TOOL_GROUPS = {
     "batch_search",
     "fs_manage",
     "system_inspect",
-    "run_pipeline"
+    "run_pipeline",
+    "tunnel_preflight"
   ],
   git: [
     "git_inspect",

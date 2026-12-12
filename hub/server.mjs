@@ -61,6 +61,7 @@ import {
 } from "./security-core.mjs";
 import { createOAuth2Manager } from "./oauth2.mjs";
 import { startAdminConsole } from "./admin-console.mjs";
+import { runPreflight, maskUrl, DEFAULT_METRICS_PORT } from "./preflight.mjs";
 import { ALL_TOOL_GROUP_NAMES, TOOL_GROUPS, normalizeToolGroups, isToolEnabledForGroups } from "./tools/tool-groups.mjs";
 import { registerDesktopTools } from "./tools/desktop-tools.mjs";
 import { registerBrowserTools } from "./tools/browser-tools.mjs";
@@ -2994,6 +2995,26 @@ function createMcpServer(requestContext = {}) {
     }
   );
 
+  // 47. Tunnel & public endpoint preflight check (origin + cloudflared metrics + public edge)
+  server.tool(
+    "tunnel_preflight",
+    "预检（preflight）公网通道：写代码或批量改文件前，探测本机 hub 源站、cloudflared/Tailscale 就绪状态与公网 URL（GET 探活期望 200/405）；waitSeconds>0 时在掉线窗口内轮询等待恢复。返回 ok/verdict/advice 与每项检查明细。",
+    {
+      url: z.string().optional().describe("Optional public MCP URL to probe. Defaults to config.publicUrl, then current-public-url.txt, then https://publicDomain+secretPath."),
+      waitSeconds: z.number().int().min(0).max(120).optional().default(0).describe("Poll until healthy for up to this many seconds (0 = single shot)."),
+      metricsPort: z.number().int().min(1).max(65535).optional().default(DEFAULT_METRICS_PORT).describe("cloudflared metrics port used for tunnel readiness (default 20241; ignored for other tunnel modes).")
+    },
+    async ({ url, waitSeconds, metricsPort }) => {
+      audit("tunnel_preflight", { url: url ? maskUrl(url) : "(auto)", waitSeconds, metricsPort });
+      try {
+        const res = await runPreflight({ config, dataDir: DATA_DIR, url: url || null, waitSeconds, metricsPort });
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], isError: !res.ok };
+      } catch (err) {
+        return { content: [{ type: "text", text: `[tunnel_preflight error] ${err?.message || err}` }], isError: true };
+      }
+    }
+  );
+
 
   // Central MCP middleware:
   // 1) Trim per-tool JSON-Schema $schema boilerplate from tools/list
@@ -3008,7 +3029,7 @@ function createMcpServer(requestContext = {}) {
   const READ_ONLY_ANNOTATION_TOOLS = new Set([
     "list_dir", "read_file", "find_files", "grep_search", "code_outline",
     "batch_read", "batch_outline", "batch_search", "project_bootstrap", "git_inspect",
-    "system_inspect",
+    "system_inspect", "tunnel_preflight",
     "list_antigravity_conversations", "read_conversation_transcript",
     "get_task_status", "list_tasks",
     "desktop_list_windows", "desktop_get_window_state", "desktop_get_desktop_state"

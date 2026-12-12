@@ -12,6 +12,7 @@
   "files": [
     "server.mjs",
     "run-all.mjs",
+    "preflight.mjs",
     "local-tools.mjs",
     "security-core.mjs",
     "oauth2.mjs",
