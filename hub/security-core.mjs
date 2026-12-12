@@ -24,79 +24,97 @@ function looksLikeRealSecretLiteral(val) {
   return true;
 }
 
+const HUB_SECRET_PATH_HINT_RE = /\/mcp-/i;
+const BEARER_HINT_RE = /bearer\s/i;
+
 const SECRET_RULES = [
   {
     type: "pem_private_key",
+    guard: (s) => s.includes("PRIVATE KEY"),
     re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{10,16384}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     replace: () => "[REDACTED:pem_private_key]"
   },
   {
     type: "anthropic_key",
+    guard: (s) => s.includes("sk-ant-"),
     re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
     replace: () => "[REDACTED:anthropic_key]"
   },
   {
     type: "openai_key",
+    guard: (s) => s.includes("sk-"),
     re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{24,}\b/g,
     replace: () => "[REDACTED:openai_key]"
   },
   {
     type: "google_api_key",
+    guard: (s) => s.includes("AIza"),
     re: /\bAIza[0-9A-Za-z_-]{35}\b/g,
     replace: () => "[REDACTED:google_api_key]"
   },
   {
     type: "github_token",
+    guard: (s) => s.includes("gh") && (s.includes("github_pat_") || s.includes("ghp_") || s.includes("gho_") || s.includes("ghu_") || s.includes("ghs_") || s.includes("ghr_")),
     re: /\b(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/g,
     replace: () => "[REDACTED:github_token]"
   },
   {
     type: "npm_token",
+    guard: (s) => s.includes("npm_"),
     re: /\bnpm_[A-Za-z0-9]{20,}\b/g,
     replace: () => "[REDACTED:npm_token]"
   },
   {
     type: "hub_oauth_token",
+    guard: (s) => s.includes("gmh_"),
     re: /\bgmh_(?:at|rt)_[A-Za-z0-9_-]{24,}\b/g,
     replace: () => "[REDACTED:hub_oauth_token]"
   },
   {
     type: "hub_secret_path",
+    guard: (s) => HUB_SECRET_PATH_HINT_RE.test(s),
     re: /\/mcp-(?:[a-z0-9_-]{1,24}-)?[0-9a-f]{24,}\b/gi,
     replace: () => "/mcp-[REDACTED:secret_path]"
   },
   {
     type: "aws_access_key",
+    guard: (s) => s.includes("AKIA") || s.includes("ASIA"),
     re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
     replace: () => "[REDACTED:aws_access_key]"
   },
   {
     type: "stripe_key",
+    guard: (s) => s.includes("sk_live_") || s.includes("sk_test_") || s.includes("rk_live_") || s.includes("rk_test_"),
     re: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}\b/g,
     replace: () => "[REDACTED:stripe_key]"
   },
   {
     type: "slack_token",
+    guard: (s) => s.includes("xox"),
     re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
     replace: () => "[REDACTED:slack_token]"
   },
   {
     type: "jwt_token",
+    guard: (s) => s.includes("eyJ"),
     re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replace: () => "[REDACTED:jwt_token]"
   },
   {
     type: "bearer_token",
+    guard: (s) => BEARER_HINT_RE.test(s),
     re: /(\bBearer\s+)([A-Za-z0-9._~+/-]{20,}=*)/gi,
     replace: (_m, prefix, val) => (PLACEHOLDER_RE.test(val) ? `${prefix}${val}` : `${prefix}[REDACTED:bearer_token]`)
   },
   {
     type: "url_password",
+    guard: (s) => s.includes("://") && s.includes("@"),
     re: /((?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s/@]{1,64}:)([^@\s/]{4,128})(@)/gi,
     replace: (_m, p1, secret, p3) => (PLACEHOLDER_RE.test(secret) ? `${p1}${secret}${p3}` : `${p1}[REDACTED:url_password]${p3}`)
   },
   {
     type: "kv_quoted_secret",
+    guard: (s) => (s.includes("=") || s.includes(":")) && (s.includes('"') || s.includes("'")),
     re: /((?:^|[\s"'`,{])(?:[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|BEARER_TOKEN|PASSWORD|PASSWD)|bearerToken|secretPath|geminiApiKey|visionGeminiApiKey|geminiCliApiKey)["']?\s*[:=]\s*)(["'])([^\s"'()[\]{}]{12,})(\2)/gim,
     replace: (_m, prefix, quote, val) => {
       if (!looksLikeRealSecretLiteral(val)) return `${prefix}${quote}${val}${quote}`;
@@ -105,6 +123,7 @@ const SECRET_RULES = [
   },
   {
     type: "env_line_secret",
+    guard: (s) => s.includes("="),
     re: /^([ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|BEARER_TOKEN|PASSWORD|PASSWD)[ \t]*=[ \t]*)([^\s"'#;,()[\]{}]{12,})([ \t]*(?:#.*)?)$/gm,
     replace: (_m, prefix, val, suffix) => {
       // Skip code expressions like os.environ.get / process.env.KEY / plain identifiers
@@ -114,6 +133,7 @@ const SECRET_RULES = [
   },
   {
     type: "yaml_unquoted_secret",
+    guard: (s) => s.includes(":"),
     re: /^([ \t]*(?:-[ \t]+)?(?:[a-z0-9_.-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|bearer[_-]?token|password|passwd)|secret|token)[ \t]*:[ \t]+)([^\s"'#;,()[\]{}]{8,})([ \t]*(?:#.*)?)$/gim,
     replace: (_m, prefix, val, suffix) => {
       if (val.includes(".") || val.includes("/") || val.startsWith("${") || !looksLikeRealSecretLiteral(val)) {
@@ -130,22 +150,24 @@ export function redactSecrets(input, { enabled = true } = {}) {
 
   let out = str;
   let redactedCount = 0;
-  const hitTypes = new Set();
+  let hitTypes = null;
 
   for (const rule of SECRET_RULES) {
+    if (rule.guard && !rule.guard(out)) continue;
     rule.re.lastIndex = 0;
     out = out.replace(rule.re, (...args) => {
       const fullMatch = args[0];
       const replaced = rule.replace(...args);
       if (replaced !== fullMatch) {
         redactedCount += 1;
+        if (!hitTypes) hitTypes = new Set();
         hitTypes.add(rule.type);
       }
       return replaced;
     });
   }
 
-  return { text: out, redactedCount, types: [...hitTypes] };
+  return { text: out, redactedCount, types: hitTypes ? [...hitTypes] : [] };
 }
 
 export function redactDeep(value, { enabled = true, maxDepth = 8 } = {}, depth = 0) {
@@ -696,20 +718,124 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
 
 // ---- Structured JSONL Audit Logger (with Secret Shield + auto-rotation) ----
 
-export function createAuditLogger({ dataDir, maxBytes = 5 * 1024 * 1024, getSecretShieldEnabled = () => true } = {}) {
+export function createAuditLogger({ dataDir, maxBytes = 5 * 1024 * 1024, flushIntervalMs = 25, getSecretShieldEnabled = () => true } = {}) {
   const jsonlPath = path.join(dataDir, "audit.jsonl");
   const legacyLogPath = path.join(dataDir, "audit.log");
   fs.mkdirSync(dataDir, { recursive: true });
 
-  function rotateIfOversized(filePath) {
+  let jsonlBytes = -1;
+  let legacyBytes = -1;
+  let pendingJsonl = [];
+  let pendingLegacy = [];
+  let pendingBytes = 0;
+  let flushTimer = null;
+  let writeChain = Promise.resolve();
+  const MAX_BATCH_BYTES = 64 * 1024;
+
+  function initSizeSync(filePath) {
     try {
-      if (fs.existsSync(filePath) && fs.statSync(filePath).size > maxBytes) {
-        const bak = `${filePath}.1`;
-        try { fs.rmSync(bak, { force: true }); } catch {}
-        fs.renameSync(filePath, bak);
-      }
+      return fs.statSync(filePath).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  function rotateSync(filePath) {
+    try {
+      const bak = `${filePath}.1`;
+      try { fs.rmSync(bak, { force: true }); } catch {}
+      fs.renameSync(filePath, bak);
     } catch {}
   }
+
+  async function rotateAsync(filePath) {
+    try {
+      const bak = `${filePath}.1`;
+      await fs.promises.rm(bak, { force: true }).catch(() => {});
+      await fs.promises.rename(filePath, bak);
+    } catch {}
+  }
+
+  function drainPending() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingJsonl.length === 0 && pendingLegacy.length === 0) return null;
+    const jsonlChunk = pendingJsonl.join("");
+    const legacyChunk = pendingLegacy.join("");
+    pendingJsonl = [];
+    pendingLegacy = [];
+    pendingBytes = 0;
+    return { jsonlChunk, legacyChunk };
+  }
+
+  function flushSync() {
+    const batch = drainPending();
+    if (!batch) return;
+    if (batch.jsonlChunk) {
+      try {
+        if (jsonlBytes < 0) jsonlBytes = initSizeSync(jsonlPath);
+        if (jsonlBytes > maxBytes) {
+          rotateSync(jsonlPath);
+          jsonlBytes = 0;
+        }
+        fs.appendFileSync(jsonlPath, batch.jsonlChunk, "utf8");
+        jsonlBytes += Buffer.byteLength(batch.jsonlChunk, "utf8");
+      } catch {}
+    }
+    if (batch.legacyChunk) {
+      try {
+        if (legacyBytes < 0) legacyBytes = initSizeSync(legacyLogPath);
+        if (legacyBytes > maxBytes) {
+          rotateSync(legacyLogPath);
+          legacyBytes = 0;
+        }
+        fs.appendFileSync(legacyLogPath, batch.legacyChunk, "utf8");
+        legacyBytes += Buffer.byteLength(batch.legacyChunk, "utf8");
+      } catch {}
+    }
+  }
+
+  function flushAsync() {
+    const batch = drainPending();
+    if (!batch) return writeChain;
+    writeChain = writeChain.then(async () => {
+      if (batch.jsonlChunk) {
+        try {
+          if (jsonlBytes < 0) {
+            jsonlBytes = await fs.promises.stat(jsonlPath).then((s) => s.size).catch(() => 0);
+          }
+          if (jsonlBytes > maxBytes) {
+            await rotateAsync(jsonlPath);
+            jsonlBytes = 0;
+          }
+          await fs.promises.appendFile(jsonlPath, batch.jsonlChunk, "utf8");
+          jsonlBytes += Buffer.byteLength(batch.jsonlChunk, "utf8");
+        } catch {}
+      }
+      if (batch.legacyChunk) {
+        try {
+          if (legacyBytes < 0) {
+            legacyBytes = await fs.promises.stat(legacyLogPath).then((s) => s.size).catch(() => 0);
+          }
+          if (legacyBytes > maxBytes) {
+            await rotateAsync(legacyLogPath);
+            legacyBytes = 0;
+          }
+          await fs.promises.appendFile(legacyLogPath, batch.legacyChunk, "utf8");
+          legacyBytes += Buffer.byteLength(batch.legacyChunk, "utf8");
+        } catch {}
+      }
+    });
+    return writeChain;
+  }
+
+  const onExitFlush = () => {
+    try { flushSync(); } catch {}
+  };
+  process.once("beforeExit", onExitFlush);
+  process.once("exit", onExitFlush);
 
   function log(tool, detail, meta = {}) {
     const shieldOn = Boolean(getSecretShieldEnabled());
@@ -728,21 +854,24 @@ export function createAuditLogger({ dataDir, maxBytes = 5 * 1024 * 1024, getSecr
       detail: safeDetail
     };
 
-    try {
-      rotateIfOversized(jsonlPath);
-      fs.appendFileSync(jsonlPath, JSON.stringify(entry) + "\n", "utf8");
-    } catch {}
+    const jsonlLine = JSON.stringify(entry) + "\n";
+    const legacyLine = `[${entry.ts}] ${entry.tool}: ${typeof safeDetail === "string" ? safeDetail : JSON.stringify(safeDetail)}\n`;
+    pendingJsonl.push(jsonlLine);
+    pendingLegacy.push(legacyLine);
+    pendingBytes += jsonlLine.length + legacyLine.length;
 
-    try {
-      rotateIfOversized(legacyLogPath);
-      const line = `[${entry.ts}] ${entry.tool}: ${typeof safeDetail === "string" ? safeDetail : JSON.stringify(safeDetail)}\n`;
-      fs.appendFileSync(legacyLogPath, line, "utf8");
-    } catch {}
+    if (pendingBytes >= MAX_BATCH_BYTES) {
+      flushAsync();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(flushAsync, flushIntervalMs);
+      if (typeof flushTimer.unref === "function") flushTimer.unref();
+    }
 
     return entry;
   }
 
   function readRecent({ limit = 100, tool = "", onlyErrors = false } = {}) {
+    flushSync();
     const cap = Math.max(1, Math.min(500, Number(limit) || 100));
     if (!fs.existsSync(jsonlPath)) return [];
     try {
@@ -776,7 +905,7 @@ export function createAuditLogger({ dataDir, maxBytes = 5 * 1024 * 1024, getSecr
     }
   }
 
-  return { jsonlPath, legacyLogPath, log, readRecent };
+  return { jsonlPath, legacyLogPath, log, readRecent, flushSync, flushAsync };
 }
 
 // ---- Write Idempotency & File Receipts Ledger (guards cloud retries against double-appends) ----

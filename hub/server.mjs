@@ -248,6 +248,7 @@ const terminalSessions = createTerminalSessionManager({
   redactText: (s) => redactSecrets(s, { enabled: config.secretShield !== false }).text
 });
 const mcpCallContext = new AsyncLocalStorage();
+const mcpRequestContext = new AsyncLocalStorage();
 const resourceLocker = createClientResourceLocker({
   defaultStickyMs: Number(config.resourceLockStickyMs) || 15000
 });
@@ -1985,14 +1986,19 @@ if (!IS_STDIO_MODE) {
 }
 
 function createMcpServer(requestContext = {}) {
-  const requestPrincipal = requestContext.principal || (IS_STDIO_MODE ? "stdio" : "http");
-  const requestClientId = requestContext.clientId || (IS_STDIO_MODE ? "stdio" : "legacy");
-  const requestPolicyOverrides = requestContext.policyOverrides || {};
+  const fallbackPrincipal = requestContext.principal || (IS_STDIO_MODE ? "stdio" : "http");
+  const fallbackClientId = requestContext.clientId || (IS_STDIO_MODE ? "stdio" : "legacy");
+  const fallbackPolicyOverrides = requestContext.policyOverrides || {};
+  const getReqCtx = () => mcpRequestContext.getStore() || {
+    principal: fallbackPrincipal,
+    clientId: fallbackClientId,
+    policyOverrides: fallbackPolicyOverrides
+  };
   const globalGroups = normalizeToolGroups(config.enabledToolGroups);
   let effectiveToolGroups = globalGroups;
   let emptyToolGroupsIntersection = false;
-  if (requestPolicyOverrides.enabledToolGroups !== undefined) {
-    const overrideGroups = normalizeToolGroups(requestPolicyOverrides.enabledToolGroups);
+  if (fallbackPolicyOverrides.enabledToolGroups !== undefined) {
+    const overrideGroups = normalizeToolGroups(fallbackPolicyOverrides.enabledToolGroups);
     const inter = overrideGroups.filter((g) => globalGroups.includes(g));
     effectiveToolGroups = inter;
     emptyToolGroupsIntersection = inter.length === 0;
@@ -2003,9 +2009,11 @@ function createMcpServer(requestContext = {}) {
   });
   const _origRegisterTool = server.tool.bind(server);
   const registeredToolNames = [];
+  const registeredToolNameSet = new Set();
   server.tool = (name, ...rest) => {
     if (emptyToolGroupsIntersection || !isToolEnabledForGroups(name, effectiveToolGroups)) return;
     registeredToolNames.push(name);
+    registeredToolNameSet.add(name);
     return _origRegisterTool(name, ...rest);
   };
   const toolCtx = {
@@ -2018,7 +2026,7 @@ function createMcpServer(requestContext = {}) {
     TMP_CAPTURES_DIR,
     DEFAULT_CWD: getDefaultCwd(),
     DEFAULT_WORKSPACE: getDefaultWorkspace(),
-    requestClientId,
+    requestClientId: fallbackClientId,
     getConfig: () => config,
     getMemoryPaths,
     audit,
@@ -2073,6 +2081,11 @@ function createMcpServer(requestContext = {}) {
       return await h({ method: "tools/call", params: { name, arguments: args || {} } }, { ...(extra || {}), __hubInternal: true });
     }
   };
+  Object.defineProperties(toolCtx, {
+    DEFAULT_CWD: { enumerable: true, get: () => getDefaultCwd() },
+    DEFAULT_WORKSPACE: { enumerable: true, get: () => getDefaultWorkspace() },
+    requestClientId: { enumerable: true, get: () => getReqCtx().clientId }
+  });
 
   // 1. Full filesystem: list (includes exact byte size & last-modified timestamp)
   server.tool(
@@ -2990,8 +3003,10 @@ function createMcpServer(requestContext = {}) {
   try {
     const handlers = server.server?._requestHandlers;
     const origList = handlers?.get("tools/list");
+    let cachedToolsListRes = null;
     if (typeof origList === "function") {
       handlers.set("tools/list", async (request, extra) => {
+        if (cachedToolsListRes) return cachedToolsListRes;
         const res = await origList(request, extra);
         for (const t of res?.tools || []) {
           if (t?.inputSchema && typeof t.inputSchema === "object") delete t.inputSchema.$schema;
@@ -3005,6 +3020,7 @@ function createMcpServer(requestContext = {}) {
             }
           }
         }
+        cachedToolsListRes = res;
         return res;
       });
     }
@@ -3012,48 +3028,52 @@ function createMcpServer(requestContext = {}) {
     if (typeof origCall === "function") {
       handlers.set("tools/call", async (request, extra) => {
         syncConfigFromDiskIfChanged();
+        const reqCtx = getReqCtx();
+        const activePrincipal = reqCtx.principal;
+        const activeClientId = reqCtx.clientId;
+        const activePolicyOverrides = reqCtx.policyOverrides || {};
         const toolName = String(request?.params?.name || "");
         const toolArgs = (request?.params?.arguments && typeof request.params.arguments === "object" && !Array.isArray(request.params.arguments))
           ? request.params.arguments
           : {};
         const t0 = Date.now();
 
-        if (!registeredToolNames.includes(toolName)) {
+        if (!registeredToolNameSet.has(toolName)) {
           const suggestions = suggestClosestTools(toolName, registeredToolNames, 3);
           const hint = suggestions.length ? ` Did you mean: ${suggestions.join(", ")}?` : "";
           const msg = `Unknown tool "${toolName}".${hint}`;
-          auditLogger.log(toolName || "(empty)", { unknownTool: true, suggestions }, { ok: false, durationMs: Date.now() - t0, principal: requestPrincipal });
+          auditLogger.log(toolName || "(empty)", { unknownTool: true, suggestions }, { ok: false, durationMs: Date.now() - t0, principal: activePrincipal });
           return { content: [{ type: "text", text: msg }], isError: true };
         }
 
         if (!IS_WIN && WINDOWS_ONLY_OCR_TOOLS.has(toolName) && !(toolName === "desktop_ocr_find" && toolArgs?.imagePath)) {
           const msg = `[Platform capability] "${toolName}" uses Windows WinRT OCR / .NET imaging and requires Windows 10/11. All code, search, shell, script, multi-agent dispatch, DevTools browser, OAuth 2.1, and memory tools work natively on ${process.platform}.`;
-          auditLogger.log(toolName, { unsupportedPlatform: process.platform }, { ok: false, durationMs: Date.now() - t0, blockedBy: "platform", principal: requestPrincipal });
+          auditLogger.log(toolName, { unsupportedPlatform: process.platform }, { ok: false, durationMs: Date.now() - t0, blockedBy: "platform", principal: activePrincipal });
           return { content: [{ type: "text", text: msg }], isError: true };
         }
         if (!IS_WIN && CUA_TOOLS.has(toolName) && (!config.cuaDriverPath || !fs.existsSync(config.cuaDriverPath))) {
           const msg = `[Platform capability] "${toolName}" requires cua-driver (configured in config.json -> cuaDriverPath). On ${process.platform}, use browser_devtools for browser automation or configure a compatible cua-driver binary.`;
-          auditLogger.log(toolName, { missingCuaDriver: process.platform }, { ok: false, durationMs: Date.now() - t0, blockedBy: "platform", principal: requestPrincipal });
+          auditLogger.log(toolName, { missingCuaDriver: process.platform }, { ok: false, durationMs: Date.now() - t0, blockedBy: "platform", principal: activePrincipal });
           return { content: [{ type: "text", text: msg }], isError: true };
         }
 
         const policyCheck = evaluateToolPolicy(toolName, toolArgs, {
-          readOnlyMode: Boolean(config.readOnlyMode || requestPolicyOverrides.readOnlyMode),
-          disableShell: Boolean(config.disableShell || requestPolicyOverrides.disableShell),
-          securityProfile: mergeSecurityProfile(config.securityProfile, requestPolicyOverrides.securityProfile),
-          pauseWrites: Boolean(config.pauseWrites || requestPolicyOverrides.pauseWrites)
+          readOnlyMode: Boolean(config.readOnlyMode || activePolicyOverrides.readOnlyMode),
+          disableShell: Boolean(config.disableShell || activePolicyOverrides.disableShell),
+          securityProfile: mergeSecurityProfile(config.securityProfile, activePolicyOverrides.securityProfile),
+          pauseWrites: Boolean(config.pauseWrites || activePolicyOverrides.pauseWrites)
         });
         if (!policyCheck.allowed) {
-          auditLogger.log(toolName, { blocked: policyCheck.reason }, { ok: false, durationMs: Date.now() - t0, blockedBy: "policy", principal: requestPrincipal });
+          auditLogger.log(toolName, { blocked: policyCheck.reason }, { ok: false, durationMs: Date.now() - t0, blockedBy: "policy", principal: activePrincipal });
           return { content: [{ type: "text", text: policyCheck.reason }], isError: true };
         }
 
         const lockSlot = config.disableResourceLock ? null : resolveResourceLockSlot(toolName, toolArgs);
-        const lockLease = resourceLocker.acquire(lockSlot, requestClientId, toolName, {
+        const lockLease = resourceLocker.acquire(lockSlot, activeClientId, toolName, {
           stickyMs: Number(config.resourceLockStickyMs) || 15000
         });
         if (!lockLease.acquired) {
-          auditLogger.log(toolName, { lockSlot, owner: lockLease.owner, ownerTool: lockLease.ownerTool }, { ok: false, durationMs: Date.now() - t0, blockedBy: "resource_lock", principal: requestPrincipal });
+          auditLogger.log(toolName, { lockSlot, owner: lockLease.owner, ownerTool: lockLease.ownerTool }, { ok: false, durationMs: Date.now() - t0, blockedBy: "resource_lock", principal: activePrincipal });
           return { content: [{ type: "text", text: lockLease.message }], isError: true };
         }
 
@@ -3070,7 +3090,7 @@ function createMcpServer(requestContext = {}) {
           ok: !result?.isError,
           durationMs: Date.now() - t0,
           redactedCount,
-          principal: requestPrincipal
+          principal: activePrincipal
         });
 
         // Collapse multiple text blocks from underlying tools/bridges into one single text block so clients displaying only the last text block never drop prior content
@@ -3101,16 +3121,16 @@ function createMcpServer(requestContext = {}) {
             const actionLower = String(toolArgs?.action || "").toLowerCase();
             if (!result?.isError) {
               if ((toolName === "local_memory" && actionLower === "read") || toolName === "project_bootstrap") {
-                memorySync.markClientSynced(requestClientId);
+                memorySync.markClientSynced(activeClientId);
               } else {
                 const handoffSummary = summarizeToolHandoff(toolName, toolArgs);
                 if (handoffSummary) {
-                  memorySync.recordHandoff({ clientId: requestClientId, toolName, summary: handoffSummary });
+                  memorySync.recordHandoff({ clientId: activeClientId, toolName, summary: handoffSummary });
                 }
               }
             }
             if (!extra?.__hubInternal && !(toolName === "local_memory" && actionLower === "read")) {
-              const syncNote = memorySync.consumeDeltaForClient(requestClientId);
+              const syncNote = memorySync.consumeDeltaForClient(activeClientId);
               if (syncNote && Array.isArray(result?.content)) {
                 const firstIdx = result.content.findIndex((b) => b?.type === "text" && typeof b.text === "string");
                 if (firstIdx >= 0) {
@@ -3146,6 +3166,70 @@ function createMcpServer(requestContext = {}) {
   } catch {}
 
   return server;
+}
+
+const HTTP_MCP_SERVER_CACHE_MAX = 16;
+const httpMcpServerCache = new Map();
+
+function computeEffectiveToolGroupsKey(policyOverrides = {}) {
+  const globalGroups = normalizeToolGroups(config.enabledToolGroups) || ALL_TOOL_GROUP_NAMES;
+  if (policyOverrides?.enabledToolGroups !== undefined) {
+    const overrideGroups = normalizeToolGroups(policyOverrides.enabledToolGroups) || ALL_TOOL_GROUP_NAMES;
+    const inter = overrideGroups.filter((g) => globalGroups.includes(g));
+    return inter.length === 0 ? "__empty__" : [...inter].sort().join(",");
+  }
+  return [...globalGroups].sort().join(",");
+}
+
+function getCachedHttpMcpEntry(policyOverrides = {}) {
+  const key = computeEffectiveToolGroupsKey(policyOverrides);
+  const existing = httpMcpServerCache.get(key);
+  if (existing) {
+    // LRU touch
+    httpMcpServerCache.delete(key);
+    httpMcpServerCache.set(key, existing);
+    return existing;
+  }
+  const server = createMcpServer({
+    principal: "http",
+    clientId: "legacy",
+    policyOverrides: policyOverrides?.enabledToolGroups !== undefined
+      ? { enabledToolGroups: policyOverrides.enabledToolGroups }
+      : {}
+  });
+  const listHandler = server.server?._requestHandlers?.get("tools/list");
+  const callHandler = server.server?._requestHandlers?.get("tools/call");
+  let cachedListJson = null;
+  let cachedListPromise = null;
+  const entry = {
+    server,
+    listHandler,
+    callHandler,
+    async getToolsListRes() {
+      if (!cachedListPromise) {
+        cachedListPromise = (typeof listHandler === "function"
+          ? listHandler({ method: "tools/list", params: {} }, {})
+          : Promise.resolve({ tools: [] }));
+      }
+      return cachedListPromise;
+    },
+    async getToolsListResultJson() {
+      if (cachedListJson !== null) return cachedListJson;
+      const listRes = await entry.getToolsListRes();
+      cachedListJson = JSON.stringify(listRes);
+      return cachedListJson;
+    }
+  };
+  if (httpMcpServerCache.size >= HTTP_MCP_SERVER_CACHE_MAX) {
+    const oldestKey = httpMcpServerCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const old = httpMcpServerCache.get(oldestKey);
+      httpMcpServerCache.delete(oldestKey);
+      try { old?.server?.close?.().catch(() => {}); } catch {}
+    }
+  }
+  httpMcpServerCache.set(key, entry);
+  return entry;
 }
 
 function timingSafeEqualStr(a, b) {
@@ -3505,36 +3589,25 @@ const httpServer = http.createServer(async (req, res) => {
         specOverrides.enabledToolGroups = requested;
       }
     }
-    const server = createMcpServer({
-      principal: requestPrincipal,
-      clientId: requestClientId,
-      policyOverrides: specOverrides
+    const cached = getCachedHttpMcpEntry(specOverrides);
+    const listRes = emptyIntersection ? { tools: [] } : await cached.getToolsListRes();
+    const rawHost = String(req.headers.host || "").split(",")[0].trim();
+    const safeHost = rawHost && !/[\s/\\@]/.test(rawHost) && /^[a-z0-9.:\[\]-]+$/i.test(rawHost)
+      ? rawHost
+      : (config.publicDomain || `127.0.0.1:${config.port || 28790}`);
+    const isLoopbackReq = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(safeHost);
+    const rawProto = String(req.headers["x-forwarded-proto"] || (isLoopbackReq ? "http" : (config.publicDomain ? "https" : "http"))).split(",")[0].trim().toLowerCase();
+    const proto = (rawProto === "https" || rawProto === "http") ? rawProto : "https";
+    const maxOps = Number(url.searchParams.get("maxOps") || 30);
+    const spec = buildOpenApiSpec({
+      tools: listRes?.tools || [],
+      serverUrl: `${proto}://${safeHost}${effectivePathname}/rest`,
+      version: HUB_VERSION,
+      maxOps,
+      authMode
     });
-    try {
-      const listHandler = server.server?._requestHandlers?.get("tools/list");
-      const listRes = emptyIntersection
-        ? { tools: [] }
-        : (typeof listHandler === "function" ? await listHandler({ method: "tools/list", params: {} }, {}) : { tools: [] });
-      const rawHost = String(req.headers.host || "").split(",")[0].trim();
-      const safeHost = rawHost && !/[\s/\\@]/.test(rawHost) && /^[a-z0-9.:\[\]-]+$/i.test(rawHost)
-        ? rawHost
-        : (config.publicDomain || `127.0.0.1:${config.port || 28790}`);
-      const isLoopbackReq = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(safeHost);
-      const rawProto = String(req.headers["x-forwarded-proto"] || (isLoopbackReq ? "http" : (config.publicDomain ? "https" : "http"))).split(",")[0].trim().toLowerCase();
-      const proto = (rawProto === "https" || rawProto === "http") ? rawProto : "https";
-      const maxOps = Number(url.searchParams.get("maxOps") || 30);
-      const spec = buildOpenApiSpec({
-        tools: listRes?.tools || [],
-        serverUrl: `${proto}://${safeHost}${effectivePathname}/rest`,
-        version: HUB_VERSION,
-        maxOps,
-        authMode
-      });
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(spec, null, 2));
-    } finally {
-      server.close().catch(() => {});
-    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(spec, null, 2));
     return;
   }
 
@@ -3571,14 +3644,12 @@ const httpServer = http.createServer(async (req, res) => {
         return;
       }
     }
-    const server = createMcpServer({
-      principal: requestPrincipal,
-      clientId: requestClientId,
-      policyOverrides: requestPolicyOverrides
-    });
+    const cached = getCachedHttpMcpEntry(requestPolicyOverrides);
     try {
-      const callHandler = server.server?._requestHandlers?.get("tools/call");
-      const out = await callHandler({ method: "tools/call", params: { name: openApiSubRoute.toolName, arguments: body || {} } }, {});
+      const out = await mcpRequestContext.run(
+        { principal: requestPrincipal, clientId: requestClientId, policyOverrides: requestPolicyOverrides },
+        () => cached.callHandler({ method: "tools/call", params: { name: openApiSubRoute.toolName, arguments: body || {} } }, {})
+      );
       const text = (out?.content || []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
       const status = out?.isError ? (text.includes("423 Locked") ? 423 : 400) : 200;
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -3587,8 +3658,6 @@ const httpServer = http.createServer(async (req, res) => {
       audit("openapi_rest_error", err?.message || String(err), { ok: false });
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Internal tool execution error" }));
-    } finally {
-      server.close().catch(() => {});
     }
     return;
   }
@@ -3667,6 +3736,57 @@ const httpServer = http.createServer(async (req, res) => {
       } catch {}
     }
 
+    // Fast-path stateless JSON-RPC dispatch for steady-state MCP calls (avoids per-request McpServer & Zod rebuild)
+    if (body && typeof body === "object" && !Array.isArray(body) && body.jsonrpc === "2.0" && typeof body.method === "string") {
+      const hasId = Object.prototype.hasOwnProperty.call(body, "id") && body.id !== undefined;
+      if (!hasId) {
+        // JSON-RPC notification (e.g. notifications/initialized)
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "ping") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }));
+        return;
+      }
+      if (body.method === "tools/list") {
+        try {
+          const cached = getCachedHttpMcpEntry(requestPolicyOverrides);
+          const resultJson = await cached.getToolsListResultJson();
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(`{"jsonrpc":"2.0","id":${JSON.stringify(body.id)},"result":${resultJson}}`);
+        } catch (err) {
+          audit("http_error", err?.message || String(err), { ok: false });
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32603, message: "Internal MCP error" } }));
+          }
+        }
+        return;
+      }
+      if (body.method === "tools/call") {
+        try {
+          const cached = getCachedHttpMcpEntry(requestPolicyOverrides);
+          const out = await mcpRequestContext.run(
+            { principal: requestPrincipal, clientId: requestClientId, policyOverrides: requestPolicyOverrides },
+            () => cached.callHandler({ method: "tools/call", params: body.params || {} }, {})
+          );
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: out }));
+        } catch (err) {
+          const code = Number.isInteger(err?.code) ? err.code : -32603;
+          const message = String(err?.message || "Internal MCP error");
+          if (code === -32603) audit("http_error", message, { ok: false });
+          if (!res.headersSent) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code, message } }));
+          }
+        }
+        return;
+      }
+    }
+
     const server = createMcpServer({
       principal: requestPrincipal,
       clientId: requestClientId,
@@ -3713,6 +3833,7 @@ let fatalExiting = false;
 process.on("uncaughtException", (err) => {
   console.error("[gemini-local-master-hub] Uncaught exception:", err?.stack || err);
   try { audit("uncaught_exception", err?.message || String(err)); } catch {}
+  try { auditLogger.flushSync(); } catch {}
   if (fatalExiting) return;
   fatalExiting = true;
   try { mcpHub.closeAll(); } catch {}
