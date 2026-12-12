@@ -410,6 +410,69 @@ function readTailLinesSafe(filePath, tailLines, maxWindowBytes = 512 * 1024) {
   return text.trim().split(/\r?\n/).filter(Boolean).slice(-tailLines);
 }
 
+const READ_FILE_CACHE_MAX = 24;
+const READ_FILE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const readFileLinesCache = new Map();
+const READ_FILE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"]);
+
+function detectBufferEncodingQuick(buf) {
+  if (!buf || buf.length === 0) return "utf-8";
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return "utf-8-bom";
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return "utf-16le";
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return "utf-16be";
+  const probe = buf.subarray(0, Math.min(buf.length, 4096));
+  if (probe.includes(0)) return "binary";
+  return "utf-8";
+}
+
+function getCachedLinesSlice(filePath, st, startLine, endLine) {
+  const cached = readFileLinesCache.get(filePath);
+  if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) return null;
+  // LRU touch
+  readFileLinesCache.delete(filePath);
+  readFileLinesCache.set(filePath, cached);
+  return cached;
+}
+
+function putCachedLines(filePath, entry) {
+  if (readFileLinesCache.size >= READ_FILE_CACHE_MAX && !readFileLinesCache.has(filePath)) {
+    const oldest = readFileLinesCache.keys().next().value;
+    if (oldest !== undefined) readFileLinesCache.delete(oldest);
+  }
+  readFileLinesCache.set(filePath, entry);
+}
+
+function sliceLinesWithValidation(allLines, startLine, endLine) {
+  const s = Number(startLine);
+  const eRaw = endLine !== undefined && endLine !== null ? Number(endLine) : (s + 249);
+  if (!Number.isInteger(s) || s < 1) {
+    throw new Error(`Invalid line range: startLine (${startLine}) must be an integer >= 1.`);
+  }
+  if (!Number.isInteger(eRaw) || eRaw < 1) {
+    throw new Error(`Invalid line range: endLine (${endLine}) must be an integer >= 1.`);
+  }
+  if (eRaw < s) {
+    throw new Error(`Invalid line range: endLine (${eRaw}) is less than startLine (${s}).`);
+  }
+  if (allLines.length === 0) {
+    if (s > 1) {
+      throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (0 lines).`);
+    }
+    return { startLine: 1, endLine: 0, totalLines: 0, totalLinesExact: true, lines: [] };
+  }
+  if (s > allLines.length) {
+    throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (${allLines.length} lines).`);
+  }
+  const e = Math.min(allLines.length, eRaw);
+  return {
+    startLine: s,
+    endLine: e,
+    totalLines: allLines.length,
+    totalLinesExact: true,
+    lines: allLines.slice(s - 1, e)
+  };
+}
+
 function readFileLineRangeSafe(filePath, startLine, endLine, maxFullReadBytes = 10 * 1024 * 1024) {
   const st = fs.statSync(filePath);
   if (!st.isFile()) {
@@ -2098,20 +2161,23 @@ function createMcpServer(requestContext = {}) {
     async ({ dirPath, maxEntries }) => {
       const resolved = resolvePathSafe(dirPath);
       audit("list_dir", resolved);
-      if (!fs.existsSync(resolved)) {
+      let dirStat;
+      try {
+        dirStat = await fs.promises.stat(resolved);
+      } catch {
         return { content: [{ type: "text", text: `Directory not found: ${resolved}` }], isError: true };
       }
-      if (!fs.statSync(resolved).isDirectory()) {
+      if (!dirStat.isDirectory()) {
         return { content: [{ type: "text", text: `Path is not a directory: ${resolved}` }], isError: true };
       }
-      const allEntries = fs.readdirSync(resolved, { withFileTypes: true });
+      const allEntries = await fs.promises.readdir(resolved, { withFileTypes: true });
       const totalCount = allEntries.length;
       const entries = allEntries.slice(0, maxEntries);
-      const lines = entries.map((e) => {
+      const lines = await Promise.all(entries.map(async (e) => {
         const full = path.join(resolved, e.name);
-        let tag = e.isDirectory() ? "[DIR] " : (e.isSymbolicLink() ? "[LINK]" : "[FILE]");
+        const tag = e.isDirectory() ? "[DIR] " : (e.isSymbolicLink() ? "[LINK]" : "[FILE]");
         try {
-          const st = fs.lstatSync(full);
+          const st = await fs.promises.lstat(full);
           const mtime = formatLocalTimestamp(st.mtime);
           if (st.isDirectory()) {
             return `${tag} ${e.name}  (${mtime})`;
@@ -2120,7 +2186,7 @@ function createMcpServer(requestContext = {}) {
         } catch {
           return `${tag} ${e.name}`;
         }
-      });
+      }));
       const shownNote = totalCount > lines.length ? `${lines.length} shown / ${totalCount} total` : `${lines.length} shown`;
       return { content: [{ type: "text", text: `Directory: ${resolved} (${shownNote})\n\n${lines.join("\n")}` }] };
     }
@@ -2139,26 +2205,61 @@ function createMcpServer(requestContext = {}) {
       const resolved = resolvePathSafe(filePath);
       const effectiveEndLine = endLine !== undefined ? endLine : (startLine + 249);
       audit("read_file", { resolved, startLine, endLine: effectiveEndLine });
-      if (!fs.existsSync(resolved)) {
+      let st;
+      try {
+        st = await fs.promises.stat(resolved);
+      } catch {
         return { content: [{ type: "text", text: `File not found: ${resolved}` }], isError: true };
       }
       try {
-        const st = fs.statSync(resolved);
         if (!st.isFile()) {
           return { content: [{ type: "text", text: `Path is not a regular file: ${resolved}` }], isError: true };
         }
         const ext = path.extname(resolved).toLowerCase();
-        const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"]);
+        if (st.size <= READ_FILE_CACHE_MAX_BYTES) {
+          let cached = getCachedLinesSlice(resolved, st, startLine, effectiveEndLine);
+          if (!cached) {
+            const buf = await fs.promises.readFile(resolved);
+            const enc = detectBufferEncodingQuick(buf);
+            if (READ_FILE_IMAGE_EXTS.has(ext) || enc === "binary") {
+              cached = { mtimeMs: st.mtimeMs, size: st.size, encoding: enc, binary: true, lines: null };
+            } else {
+              let lines = [];
+              if (buf.length > 0) {
+                lines = buf.toString("utf8").split(/\r?\n/);
+                if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+              }
+              cached = { mtimeMs: st.mtimeMs, size: st.size, encoding: enc, binary: false, lines };
+            }
+            putCachedLines(resolved, cached);
+          }
+          if (cached.binary || READ_FILE_IMAGE_EXTS.has(ext)) {
+            const mtime = formatLocalTimestamp(st.mtime);
+            const hint = READ_FILE_IMAGE_EXTS.has(ext)
+              ? `Use vision_inspect(imagePath=${JSON.stringify(resolved)}, prompt="...") to inspect its visual contents, or system_inspect(action="file_stat", filePath=${JSON.stringify(resolved)}, includeSha256=true) for metadata.`
+              : `Use system_inspect(action="file_stat", filePath=${JSON.stringify(resolved)}, includeSha256=true) for metadata instead of read_file.`;
+            return {
+              content: [{
+                type: "text",
+                text: `[Binary${READ_FILE_IMAGE_EXTS.has(ext) ? " image" : ""} file] ${resolved} (${formatBytesHuman(st.size)} / ${st.size} B | encoding=${cached.encoding} | mtime=${mtime})\n${hint}`
+              }]
+            };
+          }
+          const res = sliceLinesWithValidation(cached.lines, startLine, effectiveEndLine);
+          const slice = res.lines.map((l, i) => `${res.startLine + i}: ${l}`).join("\n");
+          const out = slice.length > config.maxOutputChars ? slice.slice(0, config.maxOutputChars) + "\n...[truncated]" : slice;
+          return { content: [{ type: "text", text: `File: ${resolved} (lines ${res.startLine}-${res.endLine}/${res.totalLines})\n\n${out}` }] };
+        }
         const enc = detectFileEncoding(resolved, 4096);
-        if (IMAGE_EXTS.has(ext) || enc === "binary") {
+        if (READ_FILE_IMAGE_EXTS.has(ext) || enc === "binary") {
           const mtime = formatLocalTimestamp(st.mtime);
-          const hint = IMAGE_EXTS.has(ext)
+          const hint = READ_FILE_IMAGE_EXTS.has(ext)
             ? `Use vision_inspect(imagePath=${JSON.stringify(resolved)}, prompt="...") to inspect its visual contents, or system_inspect(action="file_stat", filePath=${JSON.stringify(resolved)}, includeSha256=true) for metadata.`
             : `Use system_inspect(action="file_stat", filePath=${JSON.stringify(resolved)}, includeSha256=true) for metadata instead of read_file.`;
           return {
             content: [{
               type: "text",
-              text: `[Binary${IMAGE_EXTS.has(ext) ? " image" : ""} file] ${resolved} (${formatBytesHuman(st.size)} / ${st.size} B | encoding=${enc} | mtime=${mtime})\n${hint}`
+              text: `[Binary${READ_FILE_IMAGE_EXTS.has(ext) ? " image" : ""} file] ${resolved} (${formatBytesHuman(st.size)} / ${st.size} B | encoding=${enc} | mtime=${mtime})\n${hint}`
             }]
           };
         }

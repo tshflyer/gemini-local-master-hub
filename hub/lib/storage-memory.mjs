@@ -416,23 +416,43 @@ export function createSharedMemorySync({
 
   loadState();
 
-  function readFileLinesSafe(p) {
+  const EMPTY_MEM_SNAP = Object.freeze({ text: "", lines: [], sha: "", handoffBullets: [] });
+  const fileSnapCache = new Map();
+
+  function readFileLinesSafe(p, parseHandoff = false) {
+    if (!p) return EMPTY_MEM_SNAP;
     try {
-      if (!p || !fs.existsSync(p)) return { text: "", lines: [], sha: "" };
+      const st = fs.statSync(p);
+      const cached = fileSnapCache.get(p);
+      if (
+        cached &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size &&
+        cached.ctimeMs === st.ctimeMs &&
+        (!parseHandoff || cached.data.handoffBullets !== null)
+      ) {
+        return cached.data;
+      }
       const text = fs.readFileSync(p, "utf8");
       const lines = text.split(/\r?\n/);
-      return { text, lines, sha: hashTextShort(text) };
+      const handoffBullets = parseHandoff
+        ? lines.map((l) => l.trim()).filter((l) => l.startsWith("- ["))
+        : null;
+      const data = { text, lines, sha: hashTextShort(text), handoffBullets };
+      fileSnapCache.set(p, { mtimeMs: st.mtimeMs, size: st.size, ctimeMs: st.ctimeMs, data });
+      return data;
     } catch {
-      return { text: "", lines: [], sha: "" };
+      fileSnapCache.delete(p);
+      return EMPTY_MEM_SNAP;
     }
   }
 
   function getSnapshot() {
     const { memoryPath, sidecarPath, handoffPath } = getMemoryPaths();
-    const main = readFileLinesSafe(memoryPath);
-    const side = readFileLinesSafe(sidecarPath);
-    const handoff = readFileLinesSafe(handoffPath);
-    const handoffBullets = handoff.lines.map((l) => l.trim()).filter((l) => l.startsWith("- ["));
+    const main = readFileLinesSafe(memoryPath, false);
+    const side = readFileLinesSafe(sidecarPath, false);
+    const handoff = readFileLinesSafe(handoffPath, true);
+    const handoffBullets = handoff.handoffBullets || [];
     return { memoryPath, sidecarPath, handoffPath, main, side, handoff, handoffBullets };
   }
 

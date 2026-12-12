@@ -461,6 +461,10 @@ export function grepSearchSafe({
   const searchRe = isRegex
     ? new RegExp(query, caseSensitive ? "" : "i")
     : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "" : "i");
+  const wholeFilePreRe = isRegex
+    ? new RegExp(query, `${caseSensitive ? "" : "i"}m`)
+    : searchRe;
+  const exactQueryBuf = (!isRegex && caseSensitive) ? Buffer.from(query, "utf8") : null;
 
   const matches = [];
   let realMatchCount = 0;
@@ -523,24 +527,15 @@ export function grepSearchSafe({
       } catch {
         continue;
       }
-      // Skip binary files (NUL byte in first 4KB)
+      // Skip binary files (NUL byte in first 4KB via native Buffer.includes)
       const probeLen = Math.min(buf.length, 4096);
-      let isBin = false;
-      for (let i = 0; i < probeLen; i++) {
-        if (buf[i] === 0) {
-          isBin = true;
-          break;
-        }
-      }
-      if (isBin) continue;
+      if (buf.subarray(0, probeLen).includes(0)) continue;
 
       filesSearched++;
-      const lines = buf.toString("utf8").split(/\r?\n/);
-      const hitIndices = [];
-      for (let i = 0; i < lines.length; i++) {
-        if (searchRe.test(lines[i])) hitIndices.push(i);
-      }
-      if (hitIndices.length === 0) continue;
+      if (exactQueryBuf && buf.indexOf(exactQueryBuf) === -1) continue;
+      const text = buf.toString("utf8");
+      if (!exactQueryBuf && !wholeFilePreRe.test(text)) continue;
+
       if (filesOnly) {
         if (realMatchCount >= maxResults) {
           truncated = true;
@@ -551,6 +546,13 @@ export function grepSearchSafe({
         realMatchCount++;
         continue;
       }
+
+      const lines = text.split(/\r?\n/);
+      const hitIndices = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (searchRe.test(lines[i])) hitIndices.push(i);
+      }
+      if (hitIndices.length === 0) continue;
       const hitSet = ctx > 0 ? new Set(hitIndices) : null;
       const emittedLines = ctx > 0 ? new Set() : null;
       for (const i of hitIndices) {
