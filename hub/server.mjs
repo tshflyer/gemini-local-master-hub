@@ -3369,6 +3369,25 @@ const httpServer = http.createServer(async (req, res) => {
   syncConfigFromDiskIfChanged();
   const authMode = resolveEffectiveAuthMode(config);
 
+  // 诊断埋点：只记录失败状态与非 POST 探测，正常 MCP 调用不刷日志
+  const probeStartedAt = Date.now();
+  res.on("finish", () => {
+    const status = res.statusCode;
+    if (status < 400 && (req.method === "POST" || req.method === "OPTIONS")) return;
+    try {
+      audit("http_probe", {
+        method: req.method,
+        path: maskSecretPath(url.pathname),
+        status,
+        ms: Date.now() - probeStartedAt,
+        accept: String(req.headers.accept || "").slice(0, 90),
+        contentType: String(req.headers["content-type"] || "").slice(0, 60),
+        ua: String(req.headers["user-agent"] || "").slice(0, 120),
+        ip: getClientIp(req)
+      });
+    } catch {}
+  });
+
   const corsApplied = applyCorsHeaders(req, res, config.allowedOrigins || []);
   if (req.method === "OPTIONS") {
     if (corsApplied) {
@@ -3606,6 +3625,24 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
+  // 纯探活 GET/HEAD（不带 SSE Accept）：给配置页/校验器一个稳定 200；SSE 订阅仍按规范回 405
+  if ((req.method === "GET" || req.method === "HEAD") && !/text\/event-stream/i.test(String(req.headers.accept || ""))) {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(JSON.stringify({
+      ok: true,
+      service: "gemini-local-master-hub",
+      version: HUB_VERSION,
+      transport: "streamable-http",
+      authMode,
+      hint: "POST JSON-RPC to this URL (Accept: application/json, text/event-stream)"
+    }));
+    return;
+  }
+
   if (req.method === "POST") {
     const MAX_BODY_BYTES = 10 * 1024 * 1024;
     const chunks = [];
@@ -3635,6 +3672,25 @@ const httpServer = http.createServer(async (req, res) => {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Invalid JSON" }));
       return;
+    }
+
+    // 兼容只声明单种 Accept 的客户端：SDK 缺任一项都会回 406，这里先补齐
+    const accept = String(req.headers.accept || "");
+    if (!/application\/json/i.test(accept) || !/text\/event-stream/i.test(accept)) {
+      req.headers.accept = "application/json, text/event-stream";
+    }
+
+    // 每次握手都留痕：用来确认客户端请求是否真的到达本机
+    if (body && (body.method === "initialize" || body.method === "ping")) {
+      try {
+        audit("mcp_handshake", {
+          method: body.method,
+          protocol: body.params?.protocolVersion || "",
+          client: body.params?.clientInfo?.name || "",
+          ua: String(req.headers["user-agent"] || "").slice(0, 120),
+          ip: getClientIp(req)
+        });
+      } catch {}
     }
 
     const server = createMcpServer({
