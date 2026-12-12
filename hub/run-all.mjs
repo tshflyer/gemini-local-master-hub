@@ -336,7 +336,11 @@ function startTunnel() {
   }
 
   let child;
-  const protocol = cfg.tunnelProtocol || "http2";
+  const liveStartCfg = readLiveCfg();
+  const protocol = liveStartCfg.tunnelProtocol || cfg.tunnelProtocol || "http2";
+  // IPv6 边缘链路抖动会导致隧道周期性断开（公网表现为 530 窗口），默认强制 IPv4；可用 edgeIpVersion 覆盖
+  const rawEdgeIp = String(liveStartCfg.edgeIpVersion ?? cfg.edgeIpVersion ?? "4").trim();
+  const edgeIpVersion = ["4", "6", "auto"].includes(rawEdgeIp) ? rawEdgeIp : "4";
 
   if (TUNNEL_MODE === "tailscale-funnel") {
     const dnsName = getTailscaleDnsName();
@@ -418,22 +422,25 @@ function startTunnel() {
     const liveNamed = readLiveCfg();
     const tunnelName = liveNamed.tunnelName || "gemini-hub";
     const domain = liveNamed.publicDomain || "YOUR_DOMAIN";
-    const maskedUrl = `https://${domain}${maskSecretPath(liveNamed.secretPath)}`;
-    fs.rmSync(URL_FILE, { force: true });
+    const epNamed = formatActiveEndpoint(`https://${domain}`);
+    try { fs.writeFileSync(URL_FILE, epNamed.endpoint, "utf8"); } catch {}
     console.log(`[hub-daemon] Starting permanent Cloudflare Named Tunnel (${domain})...`);
     console.log(`[READY] OAuth 2.1 MCP Endpoint: https://${domain}/mcp`);
-    console.log(`[READY] Legacy Gemini Custom MCP Endpoint: ${maskedUrl} (secretPath stored in config.json only)`);
+    console.log(`[READY] Legacy Gemini Custom MCP Endpoint: https://${domain}${maskSecretPath(liveNamed.secretPath)} (secretPath stored in config.json only)`);
+    if (domain !== "YOUR_DOMAIN") {
+      setTimeout(() => selfCheckExternalHttps(`https://${domain}`).catch(() => {}), 3500).unref();
+    }
 
     child = spawn(
       cfBin,
-      ["tunnel", "--config", TUNNEL_CFG, "--protocol", protocol, "--no-autoupdate", "run", tunnelName],
+      ["tunnel", "--config", TUNNEL_CFG, "--protocol", protocol, "--edge-ip-version", edgeIpVersion, "--no-autoupdate", "run", tunnelName],
       { cwd: ROOT, stdio: "inherit", windowsHide: true, detached: !IS_WIN }
     );
   } else {
     console.log("[hub-daemon] Starting Cloudflare Quick Tunnel (trycloudflare.com)...");
     child = spawn(
       cfBin,
-      ["tunnel", "--url", `http://127.0.0.1:${port}`, "--protocol", protocol, "--no-autoupdate"],
+      ["tunnel", "--url", `http://127.0.0.1:${port}`, "--protocol", protocol, "--edge-ip-version", edgeIpVersion, "--no-autoupdate"],
       { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: !IS_WIN }
     );
     let quickBuf = "";

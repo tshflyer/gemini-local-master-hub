@@ -28,6 +28,7 @@
   "publicDomain": "mcp.example.com",
   "tunnelName": "gemini-hub",
   "tunnelProtocol": "http2",
+  "edgeIpVersion": "4",
   "agyPath": "",
   "agyStandardModel": "",
   "agyHeavyModel": "",
