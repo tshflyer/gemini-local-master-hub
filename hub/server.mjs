@@ -3358,6 +3358,34 @@ function resolveEffectiveAuthMode(cfg = config) {
 }
 
 const httpServer = http.createServer(async (req, res) => {
+  // Windows 11 (26200) 本机回环 TCP Keep-Alive 复用会触发第 2 个请求卡死；
+  // 同时拦截 res.writeHead，防止 MCP SDK (SSE) 显式覆写回 Connection: keep-alive。
+  if (process.platform === "win32") {
+    res.setHeader("Connection", "close");
+    res.shouldKeepAlive = false;
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = (statusCode, statusMessage, headers) => {
+      if (typeof statusMessage === "object" && statusMessage !== null) {
+        headers = statusMessage;
+        statusMessage = undefined;
+      }
+      res.shouldKeepAlive = false;
+      if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() !== "connection") cleaned[k] = v;
+        }
+        cleaned.Connection = "close";
+        return statusMessage !== undefined
+          ? origWriteHead(statusCode, statusMessage, cleaned)
+          : origWriteHead(statusCode, cleaned);
+      }
+      res.setHeader("Connection", "close");
+      return statusMessage !== undefined
+        ? origWriteHead(statusCode, statusMessage, headers)
+        : origWriteHead(statusCode, headers);
+    };
+  }
   let url;
   try {
     url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
@@ -3698,7 +3726,7 @@ const httpServer = http.createServer(async (req, res) => {
       clientId: requestClientId,
       policyOverrides: requestPolicyOverrides
     });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       transport.close().catch(() => {});
       server.close().catch(() => {});
