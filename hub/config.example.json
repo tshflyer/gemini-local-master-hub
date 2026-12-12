@@ -29,6 +29,7 @@
   "tunnelName": "gemini-hub",
   "tunnelProtocol": "http2",
   "edgeIpVersion": "4",
+  "disableHttpKeepAlive": false,
   "agyPath": "",
   "agyStandardModel": "",
   "agyHeavyModel": "",

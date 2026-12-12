@@ -3304,9 +3304,10 @@ function resolveEffectiveAuthMode(cfg = config) {
 }
 
 const httpServer = http.createServer(async (req, res) => {
-  // Windows 11 (26200) 本机回环 TCP Keep-Alive 复用会触发第 2 个请求卡死；
-  // 同时拦截 res.writeHead，防止 MCP SDK (SSE) 显式覆写回 Connection: keep-alive。
-  if (process.platform === "win32") {
+  syncConfigFromDiskIfChanged();
+  // 默认允许 HTTP Keep-Alive 复用以降低连接开销；仅在开启 config.disableHttpKeepAlive 时强制短连接
+  // （用于规避部分 Windows 11 回环 Keep-Alive 复用卡死问题，同时拦截 res.writeHead 防止被覆写回 keep-alive）。
+  if (config.disableHttpKeepAlive === true) {
     res.setHeader("Connection", "close");
     res.shouldKeepAlive = false;
     const origWriteHead = res.writeHead.bind(res);
@@ -3340,7 +3341,6 @@ const httpServer = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: "Invalid request URL or Host header" }));
     return;
   }
-  syncConfigFromDiskIfChanged();
   const authMode = resolveEffectiveAuthMode(config);
 
   // 诊断埋点：只记录失败状态与非 POST 探测，正常 MCP 调用不刷日志
