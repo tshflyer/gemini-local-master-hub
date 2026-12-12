@@ -78,7 +78,8 @@
     "start:stdio": "node server.mjs --stdio",
     "daemon": "node run-all.mjs",
     "doctor": "node run-all.mjs doctor",
-    "test": "node --test ../tests/*.test.mjs"
+    "test": "node --test ../tests/*.test.mjs",
+    "bench": "node ../scripts/bench.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

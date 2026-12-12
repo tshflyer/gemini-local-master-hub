@@ -30,6 +30,7 @@
   "tunnelProtocol": "http2",
   "edgeIpVersion": "4",
   "disableHttpKeepAlive": false,
+  "toolSchemaMode": "full",
   "agyPath": "",
   "agyStandardModel": "",
   "agyHeavyModel": "",

@@ -9,8 +9,6 @@ import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { configureCuaBridge, callCuaTool, getCuaStatus, closeCuaBridge } from "./cua-bridge.mjs";
 import { configureDevtoolsBridge, callDevtoolsTool, getDevtoolsStatus, closeDevtoolsBridge, reconnectDevtoolsBridge } from "./devtools-bridge.mjs";
@@ -59,8 +57,6 @@ import {
   resolveResourceLockSlot,
   createClientResourceLocker
 } from "./security-core.mjs";
-import { createOAuth2Manager } from "./oauth2.mjs";
-import { startAdminConsole } from "./admin-console.mjs";
 import { runPreflight, maskUrl, DEFAULT_METRICS_PORT } from "./preflight.mjs";
 import { ALL_TOOL_GROUP_NAMES, TOOL_GROUPS, normalizeToolGroups, isToolEnabledForGroups } from "./tools/tool-groups.mjs";
 import { registerDesktopTools } from "./tools/desktop-tools.mjs";
@@ -93,6 +89,19 @@ try {
 } catch {}
 
 const IS_STDIO_MODE = process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio";
+const [
+  { StdioServerTransport },
+  { StreamableHTTPServerTransport },
+  { createOAuth2Manager },
+  { startAdminConsole }
+] = IS_STDIO_MODE
+  ? [await import("@modelcontextprotocol/sdk/server/stdio.js"), {}, {}, {}]
+  : await Promise.all([
+      Promise.resolve({}),
+      import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
+      import("./oauth2.mjs"),
+      import("./admin-console.mjs")
+    ]);
 const GITHUB_REPO = "441777523/gemini-local-master-hub";
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || "";
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(USER_HOME, "AppData", "Local");
@@ -265,16 +274,18 @@ const memorySync = createSharedMemorySync({
   getMemoryPaths,
   sanitize: (s) => redactSecrets(s, { enabled: config.secretShield !== false }).text
 });
-const oauth2 = createOAuth2Manager({
-  dataDir: DATA_DIR,
-  getConfig: () => config,
-  onAudit: (tool, detail, meta) => {
-    auditLogger.log(tool, detail, meta);
-    if (!IS_STDIO_MODE && config.desktopNotifications !== false && (tool === "oauth_authorize_page" || tool === "oauth_token_issued")) {
-      notifyDesktop("Gemini Hub OAuth 2.1", `OAuth event: ${tool}`);
-    }
-  }
-});
+const oauth2 = IS_STDIO_MODE
+  ? null
+  : createOAuth2Manager({
+      dataDir: DATA_DIR,
+      getConfig: () => config,
+      onAudit: (tool, detail, meta) => {
+        auditLogger.log(tool, detail, meta);
+        if (!IS_STDIO_MODE && config.desktopNotifications !== false && (tool === "oauth_authorize_page" || tool === "oauth_token_issued")) {
+          notifyDesktop("Gemini Hub OAuth 2.1", `OAuth event: ${tool}`);
+        }
+      }
+    });
 
 function updateConfigLive(patch = {}) {
   const prevPause = Boolean(config.pauseWrites);
@@ -2048,6 +2059,42 @@ if (!IS_STDIO_MODE) {
   setInterval(() => checkForUpdates().catch(() => {}), 24 * 60 * 60 * 1000).unref();
 }
 
+function compactSentence(str, maxLen) {
+  if (typeof str !== "string") return str;
+  const s = str.replace(/\s+/g, " ").trim();
+  if (s.length <= maxLen) return s;
+  const dotIdx = s.search(/[。.!?;](?:\s|$)/);
+  if (dotIdx >= 16 && dotIdx + 1 <= maxLen) return s.slice(0, dotIdx + 1);
+  return s.slice(0, maxLen - 1).trimEnd() + "…";
+}
+
+function compactSchemaNode(node) {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(compactSchemaNode);
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "description" && typeof v === "string") {
+      out[k] = compactSentence(v, 56);
+    } else if (v && typeof v === "object") {
+      out[k] = compactSchemaNode(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function buildCompactToolsList(fullRes) {
+  return {
+    ...fullRes,
+    tools: (fullRes?.tools || []).map((t) => ({
+      ...t,
+      ...(typeof t.description === "string" ? { description: compactSentence(t.description, 110) } : {}),
+      ...(t.inputSchema && typeof t.inputSchema === "object" ? { inputSchema: compactSchemaNode(t.inputSchema) } : {})
+    }))
+  };
+}
+
 function createMcpServer(requestContext = {}) {
   const fallbackPrincipal = requestContext.principal || (IS_STDIO_MODE ? "stdio" : "http");
   const fallbackClientId = requestContext.clientId || (IS_STDIO_MODE ? "stdio" : "legacy");
@@ -3104,25 +3151,35 @@ function createMcpServer(requestContext = {}) {
   try {
     const handlers = server.server?._requestHandlers;
     const origList = handlers?.get("tools/list");
-    let cachedToolsListRes = null;
+    let cachedFullToolsListRes = null;
+    let cachedCompactToolsListRes = null;
     if (typeof origList === "function") {
       handlers.set("tools/list", async (request, extra) => {
-        if (cachedToolsListRes) return cachedToolsListRes;
-        const res = await origList(request, extra);
-        for (const t of res?.tools || []) {
-          if (t?.inputSchema && typeof t.inputSchema === "object") delete t.inputSchema.$schema;
-          if (t?.name && !t.annotations) {
-            if (READ_ONLY_ANNOTATION_TOOLS.has(t.name)) {
-              t.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-            } else if (NON_DESTRUCTIVE_MIXED_TOOLS.has(t.name)) {
-              t.annotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
-            } else {
-              t.annotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+        syncConfigFromDiskIfChanged();
+        if (!cachedFullToolsListRes) {
+          const res = await origList(request, extra);
+          for (const t of res?.tools || []) {
+            if (t?.inputSchema && typeof t.inputSchema === "object") delete t.inputSchema.$schema;
+            if (t?.name && !t.annotations) {
+              if (READ_ONLY_ANNOTATION_TOOLS.has(t.name)) {
+                t.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+              } else if (NON_DESTRUCTIVE_MIXED_TOOLS.has(t.name)) {
+                t.annotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+              } else {
+                t.annotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+              }
             }
           }
+          cachedFullToolsListRes = res;
         }
-        cachedToolsListRes = res;
-        return res;
+        const isCompact = String(config.toolSchemaMode || "full").trim().toLowerCase() === "compact";
+        if (isCompact) {
+          if (!cachedCompactToolsListRes) {
+            cachedCompactToolsListRes = buildCompactToolsList(cachedFullToolsListRes);
+          }
+          return cachedCompactToolsListRes;
+        }
+        return cachedFullToolsListRes;
       });
     }
     const origCall = handlers?.get("tools/call");
@@ -3273,13 +3330,14 @@ const HTTP_MCP_SERVER_CACHE_MAX = 16;
 const httpMcpServerCache = new Map();
 
 function computeEffectiveToolGroupsKey(policyOverrides = {}) {
+  const schemaMode = String(config.toolSchemaMode || "full").trim().toLowerCase() === "compact" ? "compact" : "full";
   const globalGroups = normalizeToolGroups(config.enabledToolGroups) || ALL_TOOL_GROUP_NAMES;
   if (policyOverrides?.enabledToolGroups !== undefined) {
     const overrideGroups = normalizeToolGroups(policyOverrides.enabledToolGroups) || ALL_TOOL_GROUP_NAMES;
     const inter = overrideGroups.filter((g) => globalGroups.includes(g));
-    return inter.length === 0 ? "__empty__" : [...inter].sort().join(",");
+    return `${inter.length === 0 ? "__empty__" : [...inter].sort().join(",")}|${schemaMode}`;
   }
-  return [...globalGroups].sort().join(",");
+  return `${[...globalGroups].sort().join(",")}|${schemaMode}`;
 }
 
 function getCachedHttpMcpEntry(policyOverrides = {}) {
