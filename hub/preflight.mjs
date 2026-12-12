@@ -4,8 +4,14 @@
 //   2) tunnel：cloudflared metrics 的 readyConnections（不可达则跳过，不误判）
 //   3) edge  ：公网 URL 经 Cloudflare 边缘是否能打回源站（同样期望 405）
 // 纯 Node(>=20) 实现，无第三方依赖；server.mjs 的 tunnel_preflight 工具与 scripts/preflight.mjs CLI 共用。
+import dns from "node:dns";
 import fs from "node:fs";
 import path from "node:path";
+
+// Windows 默认优先 AAAA（IPv6），访问 Cloudflare Anycast 易受运营商 IPv6 链路抖动影响而超时；统一优先 IPv4
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {}
 
 export const DEFAULT_METRICS_PORT = 20241;
 export const MAX_WAIT_SECONDS = 120;
